@@ -103,6 +103,73 @@ func saveBest() {
 	}
 }
 
+// celá obrazovka (F11), klávesa Esc ju vypne
+var (
+	getWindowLong  = user32.NewProc("GetWindowLongPtrW")
+	setWindowLong  = user32.NewProc("SetWindowLongPtrW")
+	getPlacement   = user32.NewProc("GetWindowPlacement")
+	setPlacement   = user32.NewProc("SetWindowPlacement")
+	monitorFromWin = user32.NewProc("MonitorFromWindow")
+	getMonitorInfo = user32.NewProc("GetMonitorInfoW")
+	setWindowPos   = user32.NewProc("SetWindowPos")
+	fullscreen     bool
+	savedStyle     uintptr
+	savedPlacement windowPlacement
+)
+
+type windowPlacement struct {
+	Length, Flags, ShowCmd uint32
+	Min, Max               point
+	Normal                 rect
+}
+
+type monitorInfo struct {
+	Size          uint32
+	Monitor, Work rect
+	Flags         uint32
+}
+
+func toggleFullscreen() {
+	gwlStyle := -16
+	index := uintptr(gwlStyle)
+	if !fullscreen {
+		savedStyle, _, _ = getWindowLong.Call(main_, index)
+		savedPlacement.Length = uint32(unsafe.Sizeof(savedPlacement))
+		getPlacement.Call(main_, uintptr(unsafe.Pointer(&savedPlacement)))
+		mi := monitorInfo{}
+		mi.Size = uint32(unsafe.Sizeof(mi))
+		monitor, _, _ := monitorFromWin.Call(main_, 2)
+		if ok, _, _ := getMonitorInfo.Call(monitor, uintptr(unsafe.Pointer(&mi))); ok == 0 {
+			return
+		}
+		fullscreen = true
+		setWindowLong.Call(main_, index, 0x90000000) // okno bez rámu
+		m := mi.Monitor
+		setWindowPos.Call(main_, 0, uintptr(m.L), uintptr(m.T), uintptr(m.R-m.L), uintptr(m.B-m.T), 0x0064)
+	} else {
+		fullscreen = false
+		setWindowLong.Call(main_, index, savedStyle)
+		setPlacement.Call(main_, uintptr(unsafe.Pointer(&savedPlacement)))
+		setWindowPos.Call(main_, 0, 0, 0, 0, 0, 0x0067)
+	}
+}
+
+func clientSize() (int32, int32) {
+	var r rect
+	getClientRect.Call(main_, uintptr(unsafe.Pointer(&r)))
+	return r.R, r.B
+}
+
+// layout rozmiestni prvky podľa aktuálnej veľkosti okna
+func layout() {
+	w, h := clientSize()
+	moveWindow.Call(label, 0, 15, uintptr(w), 24, 1)
+	moveWindow.Call(startButton, uintptr((w-btnW)/2), uintptr((h-btnH)/2), btnW, btnH, 1)
+	btnX = max(0, min(btnX, w-btnW))
+	btnY = max(top, min(btnY, h-btnH))
+	moveWindow.Call(button, uintptr(btnX), uintptr(btnY), btnW, btnH, 1)
+}
+
 func status(left int) {
 	setText.Call(label, ptr(fmt.Sprintf("Skóre: %d      Čas: %d s      Rekord: %d", score, left, best)))
 }
@@ -110,6 +177,9 @@ func status(left int) {
 func jump() {
 	var r rect
 	getClientRect.Call(main_, uintptr(unsafe.Pointer(&r)))
+	if r.R <= btnW || r.B <= btnH+top {
+		return
+	}
 	var c point
 	getCursorPos.Call(uintptr(unsafe.Pointer(&c)))
 	screenToCl.Call(main_, uintptr(unsafe.Pointer(&c)))
@@ -140,7 +210,8 @@ func reset() {
 func start() {
 	started = time.Now()
 	lastJump = time.Now()
-	btnX, btnY = (width-btnW)/2, (height-btnH)/2
+	w, h := clientSize()
+	btnX, btnY = (w-btnW)/2, (h-btnH)/2
 	moveWindow.Call(button, uintptr(btnX), uintptr(btnY), btnW, btnH, 1)
 	setText.Call(button, ptr("Chyť ma!"))
 	showWindow.Call(startButton, 0)
@@ -213,6 +284,11 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			jump()
 		}
 		return 0
+	case 0x0005: // WM_SIZE (1 = minimalizované)
+		if wParam != 1 && startButton != 0 {
+			layout()
+		}
+		return 0
 	case 0x0002: // WM_DESTROY
 		postQuit.Call(0)
 		return 0
@@ -232,10 +308,10 @@ func main() {
 	wc.Size = uint32(unsafe.Sizeof(wc))
 	registerClass.Call(uintptr(unsafe.Pointer(&wc)))
 
-	const style = 0x00CA0000 // titulok, menu, minimalizácia; pevná veľkosť
+	const style = 0x00CB0000 // titulok, menu, minimalizácia a maximalizácia
 	r := rect{0, 0, width, height}
 	adjustRect.Call(uintptr(unsafe.Pointer(&r)), style, 0)
-	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v1.5"), style|0x10000000,
+	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v2.0 beta (F11 = celá obrazovka)"), style|0x10000000,
 		0x80000000, 0x80000000, uintptr(r.R-r.L), uintptr(r.B-r.T), 0, 0, inst, 0)
 	label, _, _ = createWindow.Call(0, ptr("STATIC"), ptr(""), 0x50000001,
 		0, 15, width, 24, main_, 0, inst, 0)
@@ -251,6 +327,10 @@ func main() {
 		ok, _, _ := getMessage.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 		if int32(ok) <= 0 {
 			return
+		}
+		if m.Message == 0x0100 && (m.WParam == 0x7A || m.WParam == 0x1B && fullscreen) { // F11, Esc
+			toggleFullscreen()
+			continue
 		}
 		translate.Call(uintptr(unsafe.Pointer(&m)))
 		dispatch.Call(uintptr(unsafe.Pointer(&m)))
