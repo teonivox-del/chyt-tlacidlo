@@ -1,4 +1,4 @@
-// Chyť tlačidlo: tlačidlo uteká pred myšou, máš 30 sekúnd.
+// Chyť tlačidlo v2.5 beta: tlačidlo uteká pred myšou, máš 30 sekúnd.
 package main
 
 import (
@@ -40,6 +40,22 @@ var (
 	getModule     = kernel32.NewProc("GetModuleHandleW")
 )
 
+var (
+	gdi32        = syscall.NewLazyDLL("gdi32.dll")
+	createFont   = gdi32.NewProc("CreateFontW")
+	createBrush  = gdi32.NewProc("CreateSolidBrush")
+	deleteObject = gdi32.NewProc("DeleteObject")
+	selectObject = gdi32.NewProc("SelectObject")
+	setTextColor = gdi32.NewProc("SetTextColor")
+	setBkMode    = gdi32.NewProc("SetBkMode")
+	fillRect     = user32.NewProc("FillRect")
+	drawText     = user32.NewProc("DrawTextW")
+	getText      = user32.NewProc("GetWindowTextW")
+	invalidate   = user32.NewProc("InvalidateRect")
+	moveMemory   = kernel32.NewProc("RtlMoveMemory")
+	beep         = kernel32.NewProc("Beep")
+)
+
 type point struct{ X, Y int32 }
 type rect struct{ L, T, R, B int32 }
 
@@ -59,89 +75,6 @@ type msg struct {
 	Time           uint32
 	Pt             point
 	Private        uint32
-}
-
-const (
-	width, height = 640, 440
-	btnW, btnH    = 130, 46
-	top           = 50 // pruh so skóre
-	gameLength    = 30 * time.Second
-)
-
-var startButton uintptr
-
-var (
-	main_, label, button uintptr
-	btnX, btnY           int32
-	score, best          int
-	started, lastJump    time.Time
-	kind                 int // 0 obyčajné, 1 zlaté (+3), 2 bonusový čas (+2 s)
-)
-
-func str(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
-func ptr(s string) uintptr { return uintptr(unsafe.Pointer(str(s))) }
-
-type difficulty struct {
-	name, file      string
-	wait, step, min int   // prestávka medzi úskokmi v ms
-	near            int32 // z akej vzdialenosti tlačidlo uhýba
-}
-
-var difficulties = []difficulty{
-	{"ľahká", "ChytTlacidlo-rekord-lahka.txt", 900, 30, 350, 25},
-	{"stredná", "ChytTlacidlo-rekord.txt", 700, 40, 180, 35},
-	{"ťažká", "ChytTlacidlo-rekord-tazka.txt", 500, 45, 110, 55},
-}
-
-var (
-	level                    = 1
-	soundOn                  = true
-	levelButton, soundButton uintptr
-	beep                     = kernel32.NewProc("Beep")
-)
-
-// play zahrá tóny (dvojice frekvencia, trvanie v ms) bez zastavenia hry
-func play(tones ...uintptr) {
-	if !soundOn {
-		return
-	}
-	go func() {
-		for i := 0; i+1 < len(tones); i += 2 {
-			beep.Call(tones[i], tones[i+1])
-		}
-	}()
-}
-
-func labels() {
-	setText.Call(levelButton, ptr("Obtiažnosť: "+difficulties[level].name))
-	sound := "Zvuk: vypnutý"
-	if soundOn {
-		sound = "Zvuk: zapnutý"
-	}
-	setText.Call(soundButton, ptr(sound))
-}
-
-// každá obtiažnosť má vlastný rekord v priečinku %AppData%
-func recordPath() string {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(dir, difficulties[level].file)
-}
-
-func loadBest() {
-	best = 0
-	if data, err := os.ReadFile(recordPath()); err == nil {
-		best, _ = strconv.Atoi(string(data))
-	}
-}
-
-func saveBest() {
-	if p := recordPath(); p != "" {
-		// ak sa zápis nepodarí, hra pokračuje, len si rekord nezapamätá
-		_ = os.WriteFile(p, []byte(strconv.Itoa(best)), 0o644)
-	}
 }
 
 // celá obrazovka (F11), klávesa Esc ju vypne
@@ -201,102 +134,404 @@ func clientSize() (int32, int32) {
 	return r.R, r.B
 }
 
-// layout rozmiestni prvky podľa aktuálnej veľkosti okna
-func layout() {
-	w, h := clientSize()
-	moveWindow.Call(label, 0, 15, uintptr(w), 24, 1)
-	moveWindow.Call(startButton, uintptr((w-btnW)/2), uintptr((h-btnH)/2), btnW, btnH, 1)
-	btnX = max(0, min(btnX, w-btnW))
-	btnY = max(top, min(btnY, h-btnH))
-	moveWindow.Call(button, uintptr(btnX), uintptr(btnY), btnW, btnH, 1)
-	moveWindow.Call(levelButton, uintptr((w-200)/2), uintptr((h-btnH)/2+60), 200, 34, 1)
-	moveWindow.Call(soundButton, uintptr((w-200)/2), uintptr((h-btnH)/2+102), 200, 34, 1)
+const (
+	width, height = 720, 500
+	btnW, btnH    = 150, 52
+	menuW, menuH  = 260, 40
+	top           = 60 // pruh so skóre
+	gameLength    = 30 * time.Second
+	comboWindow   = 2500 * time.Millisecond
+)
+
+// farby vo formáte 0x00BBGGRR
+const (
+	colBackground = 0x2E1E1E
+	colBlue       = 0xD67A2F
+	colGold       = 0x1FC4F5
+	colGreen      = 0x4FA83A
+	colRed        = 0x3A3AD6
+	colGray       = 0x605048
+	colWhite      = 0xFFFFFF
+	colBlack      = 0x101010
+)
+
+type drawItem struct {
+	CtlType, CtlID, ItemID, ItemAction, ItemState uint32
+	Item, DC                                      uintptr
+	Rect                                          rect
+	Data                                          uintptr
 }
 
-func status(left int) {
-	setText.Call(label, ptr(fmt.Sprintf("Skóre: %d      Čas: %d s      Rekord: %d", score, left, best)))
+type difficulty struct {
+	name, file      string
+	wait, step, min int   // prestávka medzi úskokmi v ms
+	near            int32 // z akej vzdialenosti tlačidlo uhýba
 }
 
-func jump() {
-	var r rect
-	getClientRect.Call(main_, uintptr(unsafe.Pointer(&r)))
-	if r.R <= btnW || r.B <= btnH+top {
+var difficulties = []difficulty{
+	{"ľahká", "ChytTlacidlo-beta-rekord-lahka.txt", 900, 30, 350, 25},
+	{"stredná", "ChytTlacidlo-beta-rekord.txt", 700, 40, 180, 35},
+	{"ťažká", "ChytTlacidlo-beta-rekord-tazka.txt", 500, 45, 110, 55},
+}
+
+var (
+	main_, label, button, trap             uintptr
+	startButton, levelButton, soundButton  uintptr
+	font, background                       uintptr
+	btnX, btnY, trapX, trapY               int32
+	score, best, combo, kind               int // kind: 0 obyčajné, 1 zlaté, 2 čas
+	level                                  = 1
+	soundOn                                = true
+	running, paused, trapOn                bool
+	started, lastJump, lastCatch, pausedAt time.Time
+)
+
+func str(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
+func ptr(s string) uintptr { return uintptr(unsafe.Pointer(str(s))) }
+
+// play zahrá tóny (dvojice frekvencia, trvanie v ms) bez zastavenia hry
+func play(tones ...uintptr) {
+	if !soundOn {
 		return
 	}
+	go func() {
+		for i := 0; i+1 < len(tones); i += 2 {
+			beep.Call(tones[i], tones[i+1])
+		}
+	}()
+}
+
+func dataPath(name string) string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, name)
+}
+
+// ak sa zápis nepodarí, hra pokračuje, len si údaj nezapamätá
+func saveFile(name, value string) {
+	if p := dataPath(name); p != "" {
+		_ = os.WriteFile(p, []byte(value), 0o644)
+	}
+}
+
+func loadBest() {
+	best = 0
+	if data, err := os.ReadFile(dataPath(difficulties[level].file)); err == nil {
+		best, _ = strconv.Atoi(string(data))
+	}
+}
+
+const settingsFile = "ChytTlacidlo-beta-nastavenia.txt"
+
+func saveSettings() {
+	saveFile(settingsFile, fmt.Sprintf("%d %t %t", level, soundOn, fullscreen))
+}
+
+// loadSettings vráti, či bola naposledy zapnutá celá obrazovka
+func loadSettings() bool {
+	data, err := os.ReadFile(dataPath(settingsFile))
+	if err != nil {
+		return false
+	}
+	l, sound, full := 1, true, false
+	if _, err := fmt.Sscan(string(data), &l, &sound, &full); err != nil || l < 0 || l >= len(difficulties) {
+		return false
+	}
+	level, soundOn = l, sound
+	return full
+}
+
+// text nastaví nápis a prekreslí ovládací prvok
+func text(h uintptr, s string) {
+	setText.Call(h, ptr(s))
+	invalidate.Call(h, 0, 1)
+}
+
+func labels() {
+	text(levelButton, "Obtiažnosť: "+difficulties[level].name)
+	if soundOn {
+		text(soundButton, "Zvuk: zapnutý")
+	} else {
+		text(soundButton, "Zvuk: vypnutý")
+	}
+}
+
+var lastStatus string
+
+func status(left int) {
+	s := fmt.Sprintf("Skóre: %d     Čas: %d s     Rekord: %d     Combo: %d", score, left, best, combo)
+	if paused {
+		s = "PAUZA (pokračuj klávesou P)"
+	}
+	// status sa volá pri každom tiku, prekresliť len pri zmene (inak bliká)
+	if s != lastStatus {
+		lastStatus = s
+		text(label, s)
+	}
+}
+
+func secondsLeft() int {
+	if !running {
+		return int(gameLength / time.Second)
+	}
+	return int((gameLength-time.Since(started))/time.Second) + 1
+}
+
+func show(h uintptr, visible bool) {
+	cmd := uintptr(0)
+	if visible {
+		cmd = 5
+	}
+	showWindow.Call(h, cmd)
+}
+
+func showMenu(visible bool) {
+	show(startButton, visible)
+	show(levelButton, visible)
+	show(soundButton, visible)
+}
+
+func mouse() point {
 	var c point
 	getCursorPos.Call(uintptr(unsafe.Pointer(&c)))
 	screenToCl.Call(main_, uintptr(unsafe.Pointer(&c)))
-	// nové miesto musí byť ďalej od myši
-	for i := 0; i < 50; i++ {
-		btnX = rand.Int31n(r.R - btnW)
-		btnY = top + rand.Int31n(r.B-btnH-top)
-		dx, dy := btnX+btnW/2-c.X, btnY+btnH/2-c.Y
-		if dx*dx+dy*dy > 180*180 {
-			break
+	return c
+}
+
+func overlaps(x1, y1, x2, y2 int32) bool {
+	return x1 < x2+btnW+10 && x2 < x1+btnW+10 && y1 < y2+btnH+10 && y2 < y1+btnH+10
+}
+
+// freeSpot nájde miesto ďalej od myši, ktoré neprekrýva druhé tlačidlo
+func freeSpot(avoid bool, ax, ay int32) (int32, int32, bool) {
+	w, h := clientSize()
+	if w <= btnW || h <= btnH+top {
+		return 0, 0, false
+	}
+	c := mouse()
+	for i := 0; i < 100; i++ {
+		x, y := rand.Int31n(w-btnW), top+rand.Int31n(h-btnH-top)
+		dx, dy := x+btnW/2-c.X, y+btnH/2-c.Y
+		if dx*dx+dy*dy > 180*180 && !(avoid && overlaps(x, y, ax, ay)) {
+			return x, y, true
 		}
 	}
-	moveWindow.Call(button, uintptr(btnX), uintptr(btnY), btnW, btnH, 1)
+	return 0, 0, false
+}
+
+func place(h uintptr, x, y, w, ht int32) {
+	moveWindow.Call(h, uintptr(x), uintptr(y), uintptr(w), uintptr(ht), 1)
+}
+
+func jump() {
+	if x, y, ok := freeSpot(trapOn, trapX, trapY); ok {
+		btnX, btnY = x, y
+		place(button, btnX, btnY, btnW, btnH)
+	}
 	lastJump = time.Now()
 }
 
-// reset ukáže úvodnú obrazovku s tlačidlom Štart
+// po každom chytení sa s 30 % šancou objaví pasca
+func rollTrap() {
+	trapOn = false
+	if rand.Intn(10) < 3 {
+		trapX, trapY, trapOn = freeSpot(true, btnX, btnY)
+		if trapOn {
+			place(trap, trapX, trapY, btnW, btnH)
+		}
+	}
+	show(trap, trapOn)
+}
+
+// layout rozmiestni prvky podľa aktuálnej veľkosti okna
+func layout() {
+	w, h := clientSize()
+	place(label, 0, 18, w, 32)
+	y := (h-btnH)/2 - 30
+	place(startButton, (w-btnW)/2, y, btnW, btnH)
+	place(levelButton, (w-menuW)/2, y+btnH+16, menuW, menuH)
+	place(soundButton, (w-menuW)/2, y+btnH+menuH+28, menuW, menuH)
+	btnX = max(0, min(btnX, w-btnW))
+	btnY = max(top, min(btnY, h-btnH))
+	place(button, btnX, btnY, btnW, btnH)
+	trapOn = false
+	show(trap, false)
+}
+
+// reset ukáže úvodnú obrazovku
 func reset() {
-	score = 0
-	kind = 0
-	started = time.Time{}
-	showWindow.Call(button, 0)
-	showWindow.Call(startButton, 5)
-	showWindow.Call(levelButton, 5)
-	showWindow.Call(soundButton, 5)
-	status(int(gameLength / time.Second))
+	running, paused, trapOn = false, false, false
+	score, combo, kind = 0, 0, 0
+	show(button, false)
+	show(trap, false)
+	showMenu(true)
+	status(secondsLeft())
 	setFocus.Call(main_)
 }
 
 func start() {
-	started = time.Now()
-	lastJump = time.Now()
+	running = true
+	started, lastJump, lastCatch = time.Now(), time.Now(), time.Time{}
 	w, h := clientSize()
 	btnX, btnY = (w-btnW)/2, (h-btnH)/2
-	moveWindow.Call(button, uintptr(btnX), uintptr(btnY), btnW, btnH, 1)
-	setText.Call(button, ptr("Chyť ma!"))
-	showWindow.Call(startButton, 0)
-	showWindow.Call(levelButton, 0)
-	showWindow.Call(soundButton, 0)
-	showWindow.Call(button, 5)
+	place(button, btnX, btnY, btnW, btnH)
+	text(button, "Chyť ma!")
+	showMenu(false)
+	show(button, true)
 	setTimer.Call(main_, 1, 15, 0)
-	setFocus.Call(main_)
+	status(secondsLeft())
+}
+
+func pause() {
+	if !running || paused {
+		return
+	}
+	paused, pausedAt = true, time.Now()
+	show(button, false)
+	show(trap, false)
+	status(0)
+}
+
+func resume() {
+	if !paused {
+		return
+	}
+	d := time.Since(pausedAt)
+	started, lastCatch = started.Add(d), lastCatch.Add(d)
+	paused, lastJump = false, time.Now()
+	show(button, true)
+	show(trap, trapOn)
+	status(secondsLeft())
+}
+
+func catch() {
+	if time.Since(lastCatch) <= comboWindow {
+		combo++
+	} else {
+		combo = 1
+	}
+	lastCatch = time.Now()
+	switch kind {
+	case 1:
+		score += 3
+		play(988, 70, 1319, 140)
+	case 2:
+		score++
+		started = started.Add(2 * time.Second)
+		play(784, 70, 1047, 140)
+	default:
+		score++
+		play(880, 60)
+	}
+	s := []string{"Au!", "Ešte raz!", "Náhoda!", "Nechaj ma!", "Chyť ma!"}[rand.Intn(5)]
+	if combo%3 == 0 {
+		score++
+		s = "COMBO +1"
+		play(1047, 60, 1319, 60, 1568, 100)
+	}
+	kind = 0
+	switch n := rand.Intn(10); {
+	case n < 2:
+		kind, s = 1, "★ ZLATÉ +3"
+	case n < 3:
+		kind, s = 2, "ČAS +2 s"
+	}
+	text(button, s)
+	trapOn = false
+	jump()
+	rollTrap()
+	status(secondsLeft())
+}
+
+func click(h uintptr) {
+	switch {
+	case h == startButton && !running:
+		start()
+	case h == levelButton && !running:
+		level = (level + 1) % len(difficulties)
+		loadBest()
+		labels()
+		saveSettings()
+		status(secondsLeft())
+	case h == soundButton && !running:
+		soundOn = !soundOn
+		labels()
+		saveSettings()
+		play(880, 80)
+	case h == button && running && !paused:
+		catch()
+	case h == trap && running && !paused:
+		score, combo = max(0, score-2), 0
+		trapOn = false
+		show(trap, false)
+		play(220, 250)
+		status(secondsLeft())
+	}
 }
 
 func tick() {
-	if !started.IsZero() {
-		left := gameLength - time.Since(started)
-		if left <= 0 {
-			killTimer.Call(main_, 1)
-			if score > best {
-				best = score
-				saveBest()
-			}
-			status(0)
-			play(660, 150, 520, 150, 390, 300)
-			text := fmt.Sprintf("Koniec! Tvoje skóre: %d\nRekord: %d", score, best)
-			messageBox.Call(main_, ptr(text), ptr("Chyť tlačidlo"), 0x40)
-			reset()
-			return
-		}
-		status(int(left/time.Second) + 1)
-	}
-	// čím vyššie skóre, tým rýchlejšie tlačidlo uhýba
-	d := difficulties[level]
-	wait := time.Duration(max(d.min, d.wait-score*d.step)) * time.Millisecond
-	if time.Since(lastJump) < wait {
+	if !running || paused {
 		return
 	}
-	var c point
-	getCursorPos.Call(uintptr(unsafe.Pointer(&c)))
-	screenToCl.Call(main_, uintptr(unsafe.Pointer(&c)))
+	if time.Since(started) >= gameLength {
+		running = false
+		killTimer.Call(main_, 1)
+		if score > best {
+			best = score
+			saveFile(difficulties[level].file, strconv.Itoa(best))
+		}
+		status(0)
+		play(660, 150, 520, 150, 390, 300)
+		msgText := fmt.Sprintf("Koniec! Tvoje skóre: %d\nRekord: %d", score, best)
+		messageBox.Call(main_, ptr(msgText), ptr("Chyť tlačidlo v2.5 beta"), 0x40)
+		reset()
+		return
+	}
+	status(secondsLeft())
+	d := difficulties[level]
+	// čím vyššie skóre, tým rýchlejšie tlačidlo uhýba
+	if time.Since(lastJump) < time.Duration(max(d.min, d.wait-score*d.step))*time.Millisecond {
+		return
+	}
+	c := mouse()
 	if c.X > btnX-d.near && c.X < btnX+btnW+d.near && c.Y > btnY-d.near && c.Y < btnY+btnH+d.near {
 		jump()
 	}
+}
+
+// draw vykreslí farebné tlačidlo
+func draw(lParam uintptr) {
+	var item drawItem
+	moveMemory.Call(uintptr(unsafe.Pointer(&item)), lParam, unsafe.Sizeof(item))
+	fill, ink := uintptr(colGray), uintptr(colWhite)
+	switch item.Item {
+	case startButton:
+		fill = colGreen
+	case trap:
+		fill = colRed
+	case button:
+		fill = colBlue
+		if kind == 1 {
+			fill, ink = colGold, colBlack
+		} else if kind == 2 {
+			fill = colGreen
+		}
+	}
+	if item.ItemState&1 != 0 { // stlačené: stmaviť
+		fill = (fill >> 1) & 0x7F7F7F
+		ink = colWhite
+	}
+	brush, _, _ := createBrush.Call(fill)
+	fillRect.Call(item.DC, uintptr(unsafe.Pointer(&item.Rect)), brush)
+	deleteObject.Call(brush)
+	var buf [64]uint16
+	getText.Call(item.Item, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	selectObject.Call(item.DC, font)
+	setBkMode.Call(item.DC, 1)
+	setTextColor.Call(item.DC, ink)
+	drawText.Call(item.DC, uintptr(unsafe.Pointer(&buf[0])), ^uintptr(0), uintptr(unsafe.Pointer(&item.Rect)), 0x25)
 }
 
 func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
@@ -304,60 +539,26 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	case 0x0113: // WM_TIMER
 		tick()
 		return 0
-	case 0x0111: // WM_COMMAND: klik na tlačidlo
-		if lParam == startButton && (wParam>>16)&0xffff == 0 && started.IsZero() {
-			start()
-			return 0
-		}
-		if lParam == levelButton && (wParam>>16)&0xffff == 0 && started.IsZero() {
-			level = (level + 1) % len(difficulties)
-			loadBest()
-			labels()
-			status(int(gameLength / time.Second))
-			setFocus.Call(main_)
-			return 0
-		}
-		if lParam == soundButton && (wParam>>16)&0xffff == 0 && started.IsZero() {
-			soundOn = !soundOn
-			labels()
-			play(880, 80)
-			setFocus.Call(main_)
-			return 0
-		}
-		if lParam == button && (wParam>>16)&0xffff == 0 {
-			switch kind {
-			case 1:
-				score += 3
-			case 2:
-				score++
-				started = started.Add(2 * time.Second)
-			default:
-				score++
-			}
-			switch kind {
-			case 1:
-				play(988, 70, 1319, 140)
-			case 2:
-				play(784, 70, 1047, 140)
-			default:
-				play(880, 60)
-			}
-			text := []string{"Au!", "Ešte raz!", "Náhoda!", "Nechaj ma!", "Chyť ma!"}[rand.Intn(5)]
-			kind = 0
-			switch n := rand.Intn(10); {
-			case n < 2:
-				kind, text = 1, "★ ZLATÉ +3"
-			case n < 3:
-				kind, text = 2, "ČAS +2 s"
-			}
-			setText.Call(button, ptr(text))
+	case 0x0111: // WM_COMMAND: 0 = klik, 5 = druhý klik dvojkliku
+		if code := (wParam >> 16) & 0xffff; lParam != 0 && (code == 0 || code == 5) {
+			click(lParam)
 			setFocus.Call(main_) // aby sa nedalo podvádzať medzerníkom
-			jump()
 		}
 		return 0
+	case 0x002B: // WM_DRAWITEM
+		draw(lParam)
+		return 1
+	case 0x0138: // WM_CTLCOLORSTATIC
+		setTextColor.Call(wParam, colWhite)
+		setBkMode.Call(wParam, 1)
+		return background
 	case 0x0005: // WM_SIZE (1 = minimalizované)
-		if wParam != 1 && startButton != 0 {
-			layout()
+		if startButton != 0 && trap != 0 && soundButton != 0 {
+			if wParam == 1 {
+				pause()
+			} else {
+				layout()
+			}
 		}
 		return 0
 	case 0x0002: // WM_DESTROY
@@ -372,9 +573,12 @@ func main() {
 	runtime.LockOSThread()
 	inst, _, _ := getModule.Call(0)
 	cursor, _, _ := loadCursor.Call(0, 32512)
+	background, _, _ = createBrush.Call(colBackground)
+	height_ := -20
+	font, _, _ = createFont.Call(uintptr(height_), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, ptr("Segoe UI"))
 	wc := wndClass{
 		WndProc: syscall.NewCallback(wndProc), Instance: inst, Cursor: cursor,
-		Background: 16, ClassName: str("ChytTlacidlo"),
+		Background: background, ClassName: str("ChytTlacidlo"),
 	}
 	wc.Size = uint32(unsafe.Sizeof(wc))
 	registerClass.Call(uintptr(unsafe.Pointer(&wc)))
@@ -382,22 +586,31 @@ func main() {
 	const style = 0x00CB0000 // titulok, menu, minimalizácia a maximalizácia
 	r := rect{0, 0, width, height}
 	adjustRect.Call(uintptr(unsafe.Pointer(&r)), style, 0)
-	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v2.0 (F11 = celá obrazovka)"), style|0x10000000,
+	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v2.5 beta (F11 celá obrazovka, P pauza)"), style|0x10000000,
 		0x80000000, 0x80000000, uintptr(r.R-r.L), uintptr(r.B-r.T), 0, 0, inst, 0)
-	label, _, _ = createWindow.Call(0, ptr("STATIC"), ptr(""), 0x50000001,
-		0, 15, width, 24, main_, 0, inst, 0)
-	button, _, _ = createWindow.Call(0, ptr("BUTTON"), ptr(""), 0x50000000,
-		0, 0, btnW, btnH, main_, 0, inst, 0)
-	startButton, _, _ = createWindow.Call(0, ptr("BUTTON"), ptr("ŠTART"), 0x40000000,
-		(width-btnW)/2, (height-btnH)/2, btnW, btnH, main_, 0, inst, 0)
-	levelButton, _, _ = createWindow.Call(0, ptr("BUTTON"), ptr(""), 0x40000000,
-		0, 0, 200, 34, main_, 0, inst, 0)
-	soundButton, _, _ = createWindow.Call(0, ptr("BUTTON"), ptr(""), 0x40000000,
-		0, 0, 200, 34, main_, 0, inst, 0)
+
+	child := func(class, caption string, style uintptr) uintptr {
+		h, _, _ := createWindow.Call(0, ptr(class), ptr(caption), style, 0, 0, 10, 10, main_, 0, inst, 0)
+		selectFont := user32.NewProc("SendMessageW")
+		selectFont.Call(h, 0x0030, font, 1) // WM_SETFONT
+		return h
+	}
+	const ownerDraw = 0x4000000B // dieťa s vlastným kreslením
+	label = child("STATIC", "", 0x50000001)
+	button = child("BUTTON", "", ownerDraw)
+	trap = child("BUTTON", "PASCA -2", ownerDraw)
+	startButton = child("BUTTON", "ŠTART", ownerDraw)
+	levelButton = child("BUTTON", "", ownerDraw)
+	soundButton = child("BUTTON", "", ownerDraw)
+
+	wasFullscreen := loadSettings()
 	labels()
 	loadBest()
 	reset()
 	layout()
+	if wasFullscreen {
+		toggleFullscreen()
+	}
 
 	var m msg
 	for {
@@ -405,9 +618,20 @@ func main() {
 		if int32(ok) <= 0 {
 			return
 		}
-		if m.Message == 0x0100 && (m.WParam == 0x7A || m.WParam == 0x1B && fullscreen) { // F11, Esc
-			toggleFullscreen()
-			continue
+		if m.Message == 0x0100 { // WM_KEYDOWN
+			switch {
+			case m.WParam == 0x7A || m.WParam == 0x1B && fullscreen: // F11, Esc
+				toggleFullscreen()
+				saveSettings()
+				continue
+			case m.WParam == 0x50: // P
+				if paused {
+					resume()
+				} else {
+					pause()
+				}
+				continue
+			}
 		}
 		translate.Call(uintptr(unsafe.Pointer(&m)))
 		dispatch.Call(uintptr(unsafe.Pointer(&m)))
