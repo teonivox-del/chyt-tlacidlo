@@ -35,6 +35,7 @@ var (
 	messageBox    = user32.NewProc("MessageBoxW")
 	destroyWindow = user32.NewProc("DestroyWindow")
 	setFocus      = user32.NewProc("SetFocus")
+	showWindow    = user32.NewProc("ShowWindow")
 	loadCursor    = user32.NewProc("LoadCursorW")
 	getModule     = kernel32.NewProc("GetModuleHandleW")
 )
@@ -66,6 +67,8 @@ const (
 	top           = 50 // pruh so skóre
 	gameLength    = 30 * time.Second
 )
+
+var startButton uintptr
 
 var (
 	main_, label, button uintptr
@@ -123,14 +126,25 @@ func jump() {
 	lastJump = time.Now()
 }
 
+// reset ukáže úvodnú obrazovku s tlačidlom Štart
 func reset() {
 	score = 0
-	started = time.Time{}
 	kind = 0
+	started = time.Time{}
+	showWindow.Call(button, 0)
+	showWindow.Call(startButton, 5)
+	status(int(gameLength / time.Second))
+	setFocus.Call(main_)
+}
+
+func start() {
+	started = time.Now()
+	lastJump = time.Now()
 	btnX, btnY = (width-btnW)/2, (height-btnH)/2
 	moveWindow.Call(button, uintptr(btnX), uintptr(btnY), btnW, btnH, 1)
 	setText.Call(button, ptr("Chyť ma!"))
-	status(int(gameLength / time.Second))
+	showWindow.Call(startButton, 0)
+	showWindow.Call(button, 5)
 	setTimer.Call(main_, 1, 15, 0)
 	setFocus.Call(main_)
 }
@@ -145,13 +159,9 @@ func tick() {
 				saveBest()
 			}
 			status(0)
-			text := fmt.Sprintf("Koniec! Chytil si ma %d-krát.\nHráš znova?", score)
-			answer, _, _ := messageBox.Call(main_, ptr(text), ptr("Chyť tlačidlo"), 0x24) // áno/nie
-			if answer == 6 {
-				reset()
-			} else {
-				destroyWindow.Call(main_)
-			}
+			text := fmt.Sprintf("Koniec! Tvoje skóre: %d\nRekord: %d", score, best)
+			messageBox.Call(main_, ptr(text), ptr("Chyť tlačidlo"), 0x40)
+			reset()
 			return
 		}
 		status(int(left/time.Second) + 1)
@@ -176,10 +186,11 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		tick()
 		return 0
 	case 0x0111: // WM_COMMAND: klik na tlačidlo
+		if lParam == startButton && (wParam>>16)&0xffff == 0 && started.IsZero() {
+			start()
+			return 0
+		}
 		if lParam == button && (wParam>>16)&0xffff == 0 {
-			if started.IsZero() {
-				started = time.Now()
-			}
 			switch kind {
 			case 1:
 				score += 3
@@ -224,12 +235,14 @@ func main() {
 	const style = 0x00CA0000 // titulok, menu, minimalizácia; pevná veľkosť
 	r := rect{0, 0, width, height}
 	adjustRect.Call(uintptr(unsafe.Pointer(&r)), style, 0)
-	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v1.5 beta"), style|0x10000000,
+	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v1.5"), style|0x10000000,
 		0x80000000, 0x80000000, uintptr(r.R-r.L), uintptr(r.B-r.T), 0, 0, inst, 0)
 	label, _, _ = createWindow.Call(0, ptr("STATIC"), ptr(""), 0x50000001,
 		0, 15, width, 24, main_, 0, inst, 0)
 	button, _, _ = createWindow.Call(0, ptr("BUTTON"), ptr(""), 0x50000000,
 		0, 0, btnW, btnH, main_, 0, inst, 0)
+	startButton, _, _ = createWindow.Call(0, ptr("BUTTON"), ptr("ŠTART"), 0x40000000,
+		(width-btnW)/2, (height-btnH)/2, btnW, btnH, main_, 0, inst, 0)
 	loadBest()
 	reset()
 
