@@ -4,7 +4,10 @@ package main
 import (
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 	"unsafe"
@@ -69,10 +72,33 @@ var (
 	btnX, btnY           int32
 	score, best          int
 	started, lastJump    time.Time
+	kind                 int // 0 obyčajné, 1 zlaté (+3), 2 bonusový čas (+2 s)
 )
 
 func str(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
 func ptr(s string) uintptr { return uintptr(unsafe.Pointer(str(s))) }
+
+// rekord sa ukladá do %AppData%\ChytTlacidlo-rekord.txt
+func recordPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "ChytTlacidlo-rekord.txt")
+}
+
+func loadBest() {
+	if data, err := os.ReadFile(recordPath()); err == nil {
+		best, _ = strconv.Atoi(string(data))
+	}
+}
+
+func saveBest() {
+	if p := recordPath(); p != "" {
+		// ak sa zápis nepodarí, hra pokračuje, len si rekord nezapamätá
+		_ = os.WriteFile(p, []byte(strconv.Itoa(best)), 0o644)
+	}
+}
 
 func status(left int) {
 	setText.Call(label, ptr(fmt.Sprintf("Skóre: %d      Čas: %d s      Rekord: %d", score, left, best)))
@@ -100,6 +126,7 @@ func jump() {
 func reset() {
 	score = 0
 	started = time.Time{}
+	kind = 0
 	btnX, btnY = (width-btnW)/2, (height-btnH)/2
 	moveWindow.Call(button, uintptr(btnX), uintptr(btnY), btnW, btnH, 1)
 	setText.Call(button, ptr("Chyť ma!"))
@@ -115,6 +142,7 @@ func tick() {
 			killTimer.Call(main_, 1)
 			if score > best {
 				best = score
+				saveBest()
 			}
 			status(0)
 			text := fmt.Sprintf("Koniec! Chytil si ma %d-krát.\nHráš znova?", score)
@@ -152,8 +180,24 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			if started.IsZero() {
 				started = time.Now()
 			}
-			score++
-			setText.Call(button, ptr([]string{"Au!", "Ešte raz!", "Náhoda!", "Nechaj ma!", "Chyť ma!"}[rand.Intn(5)]))
+			switch kind {
+			case 1:
+				score += 3
+			case 2:
+				score++
+				started = started.Add(2 * time.Second)
+			default:
+				score++
+			}
+			text := []string{"Au!", "Ešte raz!", "Náhoda!", "Nechaj ma!", "Chyť ma!"}[rand.Intn(5)]
+			kind = 0
+			switch n := rand.Intn(10); {
+			case n < 2:
+				kind, text = 1, "★ ZLATÉ +3"
+			case n < 3:
+				kind, text = 2, "ČAS +2 s"
+			}
+			setText.Call(button, ptr(text))
 			setFocus.Call(main_) // aby sa nedalo podvádzať medzerníkom
 			jump()
 		}
@@ -180,12 +224,13 @@ func main() {
 	const style = 0x00CA0000 // titulok, menu, minimalizácia; pevná veľkosť
 	r := rect{0, 0, width, height}
 	adjustRect.Call(uintptr(unsafe.Pointer(&r)), style, 0)
-	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo"), style|0x10000000,
+	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v1.5 beta"), style|0x10000000,
 		0x80000000, 0x80000000, uintptr(r.R-r.L), uintptr(r.B-r.T), 0, 0, inst, 0)
 	label, _, _ = createWindow.Call(0, ptr("STATIC"), ptr(""), 0x50000001,
 		0, 15, width, 24, main_, 0, inst, 0)
 	button, _, _ = createWindow.Call(0, ptr("BUTTON"), ptr(""), 0x50000000,
 		0, 0, btnW, btnH, main_, 0, inst, 0)
+	loadBest()
 	reset()
 
 	var m msg
