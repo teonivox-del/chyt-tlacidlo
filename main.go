@@ -81,16 +81,57 @@ var (
 func str(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
 func ptr(s string) uintptr { return uintptr(unsafe.Pointer(str(s))) }
 
-// rekord sa ukladá do %AppData%\ChytTlacidlo-rekord.txt
+type difficulty struct {
+	name, file      string
+	wait, step, min int   // prestávka medzi úskokmi v ms
+	near            int32 // z akej vzdialenosti tlačidlo uhýba
+}
+
+var difficulties = []difficulty{
+	{"ľahká", "ChytTlacidlo-rekord-lahka.txt", 900, 30, 350, 25},
+	{"stredná", "ChytTlacidlo-rekord.txt", 700, 40, 180, 35},
+	{"ťažká", "ChytTlacidlo-rekord-tazka.txt", 500, 45, 110, 55},
+}
+
+var (
+	level                    = 1
+	soundOn                  = true
+	levelButton, soundButton uintptr
+	beep                     = kernel32.NewProc("Beep")
+)
+
+// play zahrá tóny (dvojice frekvencia, trvanie v ms) bez zastavenia hry
+func play(tones ...uintptr) {
+	if !soundOn {
+		return
+	}
+	go func() {
+		for i := 0; i+1 < len(tones); i += 2 {
+			beep.Call(tones[i], tones[i+1])
+		}
+	}()
+}
+
+func labels() {
+	setText.Call(levelButton, ptr("Obtiažnosť: "+difficulties[level].name))
+	sound := "Zvuk: vypnutý"
+	if soundOn {
+		sound = "Zvuk: zapnutý"
+	}
+	setText.Call(soundButton, ptr(sound))
+}
+
+// každá obtiažnosť má vlastný rekord v priečinku %AppData%
 func recordPath() string {
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(dir, "ChytTlacidlo-rekord.txt")
+	return filepath.Join(dir, difficulties[level].file)
 }
 
 func loadBest() {
+	best = 0
 	if data, err := os.ReadFile(recordPath()); err == nil {
 		best, _ = strconv.Atoi(string(data))
 	}
@@ -168,6 +209,8 @@ func layout() {
 	btnX = max(0, min(btnX, w-btnW))
 	btnY = max(top, min(btnY, h-btnH))
 	moveWindow.Call(button, uintptr(btnX), uintptr(btnY), btnW, btnH, 1)
+	moveWindow.Call(levelButton, uintptr((w-200)/2), uintptr((h-btnH)/2+60), 200, 34, 1)
+	moveWindow.Call(soundButton, uintptr((w-200)/2), uintptr((h-btnH)/2+102), 200, 34, 1)
 }
 
 func status(left int) {
@@ -203,6 +246,8 @@ func reset() {
 	started = time.Time{}
 	showWindow.Call(button, 0)
 	showWindow.Call(startButton, 5)
+	showWindow.Call(levelButton, 5)
+	showWindow.Call(soundButton, 5)
 	status(int(gameLength / time.Second))
 	setFocus.Call(main_)
 }
@@ -215,6 +260,8 @@ func start() {
 	moveWindow.Call(button, uintptr(btnX), uintptr(btnY), btnW, btnH, 1)
 	setText.Call(button, ptr("Chyť ma!"))
 	showWindow.Call(startButton, 0)
+	showWindow.Call(levelButton, 0)
+	showWindow.Call(soundButton, 0)
 	showWindow.Call(button, 5)
 	setTimer.Call(main_, 1, 15, 0)
 	setFocus.Call(main_)
@@ -230,6 +277,7 @@ func tick() {
 				saveBest()
 			}
 			status(0)
+			play(660, 150, 520, 150, 390, 300)
 			text := fmt.Sprintf("Koniec! Tvoje skóre: %d\nRekord: %d", score, best)
 			messageBox.Call(main_, ptr(text), ptr("Chyť tlačidlo"), 0x40)
 			reset()
@@ -238,15 +286,15 @@ func tick() {
 		status(int(left/time.Second) + 1)
 	}
 	// čím vyššie skóre, tým rýchlejšie tlačidlo uhýba
-	wait := time.Duration(max(180, 700-score*40)) * time.Millisecond
+	d := difficulties[level]
+	wait := time.Duration(max(d.min, d.wait-score*d.step)) * time.Millisecond
 	if time.Since(lastJump) < wait {
 		return
 	}
 	var c point
 	getCursorPos.Call(uintptr(unsafe.Pointer(&c)))
 	screenToCl.Call(main_, uintptr(unsafe.Pointer(&c)))
-	const near = 35
-	if c.X > btnX-near && c.X < btnX+btnW+near && c.Y > btnY-near && c.Y < btnY+btnH+near {
+	if c.X > btnX-d.near && c.X < btnX+btnW+d.near && c.Y > btnY-d.near && c.Y < btnY+btnH+d.near {
 		jump()
 	}
 }
@@ -261,6 +309,21 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			start()
 			return 0
 		}
+		if lParam == levelButton && (wParam>>16)&0xffff == 0 && started.IsZero() {
+			level = (level + 1) % len(difficulties)
+			loadBest()
+			labels()
+			status(int(gameLength / time.Second))
+			setFocus.Call(main_)
+			return 0
+		}
+		if lParam == soundButton && (wParam>>16)&0xffff == 0 && started.IsZero() {
+			soundOn = !soundOn
+			labels()
+			play(880, 80)
+			setFocus.Call(main_)
+			return 0
+		}
 		if lParam == button && (wParam>>16)&0xffff == 0 {
 			switch kind {
 			case 1:
@@ -270,6 +333,14 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 				started = started.Add(2 * time.Second)
 			default:
 				score++
+			}
+			switch kind {
+			case 1:
+				play(988, 70, 1319, 140)
+			case 2:
+				play(784, 70, 1047, 140)
+			default:
+				play(880, 60)
 			}
 			text := []string{"Au!", "Ešte raz!", "Náhoda!", "Nechaj ma!", "Chyť ma!"}[rand.Intn(5)]
 			kind = 0
@@ -311,7 +382,7 @@ func main() {
 	const style = 0x00CB0000 // titulok, menu, minimalizácia a maximalizácia
 	r := rect{0, 0, width, height}
 	adjustRect.Call(uintptr(unsafe.Pointer(&r)), style, 0)
-	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v2.0 beta (F11 = celá obrazovka)"), style|0x10000000,
+	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v2.0 (F11 = celá obrazovka)"), style|0x10000000,
 		0x80000000, 0x80000000, uintptr(r.R-r.L), uintptr(r.B-r.T), 0, 0, inst, 0)
 	label, _, _ = createWindow.Call(0, ptr("STATIC"), ptr(""), 0x50000001,
 		0, 15, width, 24, main_, 0, inst, 0)
@@ -319,8 +390,14 @@ func main() {
 		0, 0, btnW, btnH, main_, 0, inst, 0)
 	startButton, _, _ = createWindow.Call(0, ptr("BUTTON"), ptr("ŠTART"), 0x40000000,
 		(width-btnW)/2, (height-btnH)/2, btnW, btnH, main_, 0, inst, 0)
+	levelButton, _, _ = createWindow.Call(0, ptr("BUTTON"), ptr(""), 0x40000000,
+		0, 0, 200, 34, main_, 0, inst, 0)
+	soundButton, _, _ = createWindow.Call(0, ptr("BUTTON"), ptr(""), 0x40000000,
+		0, 0, 200, 34, main_, 0, inst, 0)
+	labels()
 	loadBest()
 	reset()
+	layout()
 
 	var m msg
 	for {
