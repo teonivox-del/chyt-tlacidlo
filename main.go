@@ -1,4 +1,4 @@
-// Chyť tlačidlo v3.0 beta: tlačidlo uteká pred myšou, máš 30 sekúnd.
+// Chyť tlačidlo v3.0: tlačidlo uteká pred myšou, máš 30 sekúnd.
 package main
 
 import (
@@ -589,7 +589,7 @@ func tick() {
 		status(0)
 		play(660, 150, 520, 150, 390, 300)
 		msgText := fmt.Sprintf("Koniec! Tvoje skóre: %d\nRekord: %d", score, best)
-		messageBox.Call(main_, ptr(msgText), ptr("Chyť tlačidlo v3.0 beta"), 0x40)
+		messageBox.Call(main_, ptr(msgText), ptr("Chyť tlačidlo v3.0"), 0x40)
 		reset()
 		return
 	}
@@ -695,7 +695,7 @@ func main() {
 	const style = 0x00CB0000 // titulok, menu, minimalizácia a maximalizácia
 	r := rect{0, 0, width, height}
 	adjustRect.Call(uintptr(unsafe.Pointer(&r)), style, 0)
-	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v3.0 beta (F11 celá obrazovka, P pauza)"), style|0x10000000,
+	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v3.0 (F11 celá obrazovka, P pauza)"), style|0x10000000,
 		0x80000000, 0x80000000, uintptr(r.R-r.L), uintptr(r.B-r.T), 0, 0, inst, 0)
 
 	child := func(class, caption string, style uintptr) uintptr {
