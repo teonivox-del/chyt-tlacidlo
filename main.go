@@ -1,4 +1,4 @@
-// Chyť tlačidlo v2.5 beta: tlačidlo uteká pred myšou, máš 30 sekúnd.
+// Chyť tlačidlo v2.5: tlačidlo uteká pred myšou, máš 30 sekúnd.
 package main
 
 import (
@@ -139,7 +139,6 @@ const (
 	btnW, btnH    = 150, 52
 	menuW, menuH  = 260, 40
 	top           = 60 // pruh so skóre
-	gameLength    = 30 * time.Second
 	comboWindow   = 2500 * time.Millisecond
 )
 
@@ -166,6 +165,38 @@ type difficulty struct {
 	name, file      string
 	wait, step, min int   // prestávka medzi úskokmi v ms
 	near            int32 // z akej vzdialenosti tlačidlo uhýba
+}
+
+const (
+	classicLength  = 30 * time.Second
+	survivalLength = 10 * time.Second
+)
+
+var (
+	survival               bool
+	modeButton, helpButton uintptr
+)
+
+const helpText = "Klikni na ŠTART a chytaj tlačidlo, ktoré uteká pred myšou.\n\n" +
+	"KLASIKA: 30 sekúnd, nazbieraj čo najviac bodov.\n" +
+	"PREŽITIE: začínaš s 10 sekundami. Chytenie pridá 1 s (od 20 bodov pol sekundy), pasca uberie 3 s.\n\n" +
+	"★ ZLATÉ = 3 body\nČAS +2 s = bod a čas navyše\nPASCA -2 = stratíš 2 body\n" +
+	"Každé tretie rýchle chytenie po sebe = bod navyše\n\n" +
+	"P = pauza, F11 = celá obrazovka, Esc = koniec celej obrazovky"
+
+func roundLength() time.Duration {
+	if survival {
+		return survivalLength
+	}
+	return classicLength
+}
+
+// každý režim a obtiažnosť má vlastný rekord
+func recordFile() string {
+	if survival {
+		return "prezitie-" + difficulties[level].file
+	}
+	return difficulties[level].file
 }
 
 var difficulties = []difficulty{
@@ -218,7 +249,7 @@ func saveFile(name, value string) {
 
 func loadBest() {
 	best = 0
-	if data, err := os.ReadFile(dataPath(difficulties[level].file)); err == nil {
+	if data, err := os.ReadFile(dataPath(recordFile())); err == nil {
 		best, _ = strconv.Atoi(string(data))
 	}
 }
@@ -226,7 +257,7 @@ func loadBest() {
 const settingsFile = "ChytTlacidlo-beta-nastavenia.txt"
 
 func saveSettings() {
-	saveFile(settingsFile, fmt.Sprintf("%d %t %t", level, soundOn, fullscreen))
+	saveFile(settingsFile, fmt.Sprintf("%d %t %t %t", level, soundOn, fullscreen, survival))
 }
 
 // loadSettings vráti, či bola naposledy zapnutá celá obrazovka
@@ -235,11 +266,12 @@ func loadSettings() bool {
 	if err != nil {
 		return false
 	}
-	l, sound, full := 1, true, false
-	if _, err := fmt.Sscan(string(data), &l, &sound, &full); err != nil || l < 0 || l >= len(difficulties) {
+	l, sound, full, surv := 1, true, false, false
+	// staršie nastavenia nemajú štvrtý údaj (režim), stačia tri
+	if n, _ := fmt.Sscan(string(data), &l, &sound, &full, &surv); n < 3 || l < 0 || l >= len(difficulties) {
 		return false
 	}
-	level, soundOn = l, sound
+	level, soundOn, survival = l, sound, surv
 	return full
 }
 
@@ -250,6 +282,11 @@ func text(h uintptr, s string) {
 }
 
 func labels() {
+	if survival {
+		text(modeButton, "Režim: prežitie")
+	} else {
+		text(modeButton, "Režim: klasika")
+	}
 	text(levelButton, "Obtiažnosť: "+difficulties[level].name)
 	if soundOn {
 		text(soundButton, "Zvuk: zapnutý")
@@ -274,9 +311,9 @@ func status(left int) {
 
 func secondsLeft() int {
 	if !running {
-		return int(gameLength / time.Second)
+		return int(roundLength() / time.Second)
 	}
-	return int((gameLength-time.Since(started))/time.Second) + 1
+	return max(0, int((roundLength()-time.Since(started))/time.Second)+1)
 }
 
 func show(h uintptr, visible bool) {
@@ -291,6 +328,8 @@ func showMenu(visible bool) {
 	show(startButton, visible)
 	show(levelButton, visible)
 	show(soundButton, visible)
+	show(modeButton, visible)
+	show(helpButton, visible)
 }
 
 func mouse() point {
@@ -353,6 +392,8 @@ func layout() {
 	place(startButton, (w-btnW)/2, y, btnW, btnH)
 	place(levelButton, (w-menuW)/2, y+btnH+16, menuW, menuH)
 	place(soundButton, (w-menuW)/2, y+btnH+menuH+28, menuW, menuH)
+	place(modeButton, (w-menuW)/2, y+btnH+2*menuH+40, menuW, menuH)
+	place(helpButton, (w-menuW)/2, y+btnH+3*menuH+52, menuW, menuH)
 	btnX = max(0, min(btnX, w-btnW))
 	btnY = max(top, min(btnY, h-btnH))
 	place(button, btnX, btnY, btnW, btnH)
@@ -413,6 +454,13 @@ func catch() {
 		combo = 1
 	}
 	lastCatch = time.Now()
+	if survival {
+		if score < 20 {
+			started = started.Add(time.Second)
+		} else {
+			started = started.Add(time.Second / 2)
+		}
+	}
 	switch kind {
 	case 1:
 		score += 3
@@ -447,6 +495,14 @@ func catch() {
 
 func click(h uintptr) {
 	switch {
+	case h == modeButton && !running:
+		survival = !survival
+		loadBest()
+		labels()
+		saveSettings()
+		status(secondsLeft())
+	case h == helpButton && !running:
+		messageBox.Call(main_, ptr(helpText), ptr("Ako hrať"), 0x40)
 	case h == startButton && !running:
 		start()
 	case h == levelButton && !running:
@@ -464,6 +520,9 @@ func click(h uintptr) {
 		catch()
 	case h == trap && running && !paused:
 		score, combo = max(0, score-2), 0
+		if survival {
+			started = started.Add(-3 * time.Second)
+		}
 		trapOn = false
 		show(trap, false)
 		play(220, 250)
@@ -475,17 +534,17 @@ func tick() {
 	if !running || paused {
 		return
 	}
-	if time.Since(started) >= gameLength {
+	if time.Since(started) >= roundLength() {
 		running = false
 		killTimer.Call(main_, 1)
 		if score > best {
 			best = score
-			saveFile(difficulties[level].file, strconv.Itoa(best))
+			saveFile(recordFile(), strconv.Itoa(best))
 		}
 		status(0)
 		play(660, 150, 520, 150, 390, 300)
 		msgText := fmt.Sprintf("Koniec! Tvoje skóre: %d\nRekord: %d", score, best)
-		messageBox.Call(main_, ptr(msgText), ptr("Chyť tlačidlo v2.5 beta"), 0x40)
+		messageBox.Call(main_, ptr(msgText), ptr("Chyť tlačidlo v2.5"), 0x40)
 		reset()
 		return
 	}
@@ -553,7 +612,7 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		setBkMode.Call(wParam, 1)
 		return background
 	case 0x0005: // WM_SIZE (1 = minimalizované)
-		if startButton != 0 && trap != 0 && soundButton != 0 {
+		if startButton != 0 && trap != 0 && helpButton != 0 {
 			if wParam == 1 {
 				pause()
 			} else {
@@ -586,7 +645,7 @@ func main() {
 	const style = 0x00CB0000 // titulok, menu, minimalizácia a maximalizácia
 	r := rect{0, 0, width, height}
 	adjustRect.Call(uintptr(unsafe.Pointer(&r)), style, 0)
-	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v2.5 beta (F11 celá obrazovka, P pauza)"), style|0x10000000,
+	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v2.5 (F11 celá obrazovka, P pauza)"), style|0x10000000,
 		0x80000000, 0x80000000, uintptr(r.R-r.L), uintptr(r.B-r.T), 0, 0, inst, 0)
 
 	child := func(class, caption string, style uintptr) uintptr {
@@ -602,6 +661,8 @@ func main() {
 	startButton = child("BUTTON", "ŠTART", ownerDraw)
 	levelButton = child("BUTTON", "", ownerDraw)
 	soundButton = child("BUTTON", "", ownerDraw)
+	modeButton = child("BUTTON", "", ownerDraw)
+	helpButton = child("BUTTON", "Ako hrať", ownerDraw)
 
 	wasFullscreen := loadSettings()
 	labels()
