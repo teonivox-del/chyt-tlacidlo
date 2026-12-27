@@ -1,4 +1,4 @@
-// Chyť tlačidlo v2.5: tlačidlo uteká pred myšou, máš 30 sekúnd.
+// Chyť tlačidlo v3.0 beta: tlačidlo uteká pred myšou, máš 30 sekúnd.
 package main
 
 import (
@@ -151,6 +151,7 @@ const (
 	colRed        = 0x3A3AD6
 	colGray       = 0x605048
 	colWhite      = 0xFFFFFF
+	colIce        = 0xF5E6A8
 	colBlack      = 0x101010
 )
 
@@ -180,9 +181,38 @@ var (
 const helpText = "Klikni na ŠTART a chytaj tlačidlo, ktoré uteká pred myšou.\n\n" +
 	"KLASIKA: 30 sekúnd, nazbieraj čo najviac bodov.\n" +
 	"PREŽITIE: začínaš s 10 sekundami. Chytenie pridá 1 s (od 20 bodov pol sekundy), pasca uberie 3 s.\n\n" +
-	"★ ZLATÉ = 3 body\nČAS +2 s = bod a čas navyše\nPASCA -2 = stratíš 2 body\n" +
+	"★ ZLATÉ = 3 body\nČAS +2 s = bod a čas navyše\n❄ MRÁZ = bod a tlačidlo 3 sekundy neuteká\nPASCA -2 = stratíš 2 body\n" +
 	"Každé tretie rýchle chytenie po sebe = bod navyše\n\n" +
 	"P = pauza, F11 = celá obrazovka, Esc = koniec celej obrazovky"
+
+var (
+	statsButton              uintptr
+	frozenUntil              time.Time
+	roundCatches, roundTraps int
+)
+
+const statsFile = "ChytTlacidlo-v3-statistiky.txt"
+
+// štatistiky: počet hier, chytení a spustených pascí
+func loadStats() (games, catches, traps int) {
+	if data, err := os.ReadFile(dataPath(statsFile)); err == nil {
+		if n, _ := fmt.Sscan(string(data), &games, &catches, &traps); n < 3 {
+			return 0, 0, 0
+		}
+	}
+	return
+}
+
+func saveRound() {
+	games, catches, traps := loadStats()
+	saveFile(statsFile, fmt.Sprintf("%d %d %d", games+1, catches+roundCatches, traps+roundTraps))
+}
+
+func showStats() {
+	games, catches, traps := loadStats()
+	s := fmt.Sprintf("Odohrané hry: %d\nChytenia spolu: %d\nSpustené pasce: %d", games, catches, traps)
+	messageBox.Call(main_, ptr(s), ptr("Štatistiky"), 0x40)
+}
 
 func roundLength() time.Duration {
 	if survival {
@@ -194,9 +224,9 @@ func roundLength() time.Duration {
 // každý režim a obtiažnosť má vlastný rekord
 func recordFile() string {
 	if survival {
-		return "prezitie-" + difficulties[level].file
+		return "v3-prezitie-" + difficulties[level].file
 	}
-	return difficulties[level].file
+	return "v3-" + difficulties[level].file
 }
 
 var difficulties = []difficulty{
@@ -330,6 +360,7 @@ func showMenu(visible bool) {
 	show(soundButton, visible)
 	show(modeButton, visible)
 	show(helpButton, visible)
+	show(statsButton, visible)
 }
 
 func mouse() point {
@@ -393,7 +424,8 @@ func layout() {
 	place(levelButton, (w-menuW)/2, y+btnH+16, menuW, menuH)
 	place(soundButton, (w-menuW)/2, y+btnH+menuH+28, menuW, menuH)
 	place(modeButton, (w-menuW)/2, y+btnH+2*menuH+40, menuW, menuH)
-	place(helpButton, (w-menuW)/2, y+btnH+3*menuH+52, menuW, menuH)
+	place(helpButton, (w-menuW)/2, y+btnH+3*menuH+52, menuW/2-6, menuH)
+	place(statsButton, w/2+6, y+btnH+3*menuH+52, menuW/2-6, menuH)
 	btnX = max(0, min(btnX, w-btnW))
 	btnY = max(top, min(btnY, h-btnH))
 	place(button, btnX, btnY, btnW, btnH)
@@ -414,6 +446,7 @@ func reset() {
 
 func start() {
 	running = true
+	frozenUntil, roundCatches, roundTraps = time.Time{}, 0, 0
 	started, lastJump, lastCatch = time.Now(), time.Now(), time.Time{}
 	w, h := clientSize()
 	btnX, btnY = (w-btnW)/2, (h-btnH)/2
@@ -441,6 +474,7 @@ func resume() {
 	}
 	d := time.Since(pausedAt)
 	started, lastCatch = started.Add(d), lastCatch.Add(d)
+	frozenUntil = frozenUntil.Add(d)
 	paused, lastJump = false, time.Now()
 	show(button, true)
 	show(trap, trapOn)
@@ -454,6 +488,7 @@ func catch() {
 		combo = 1
 	}
 	lastCatch = time.Now()
+	roundCatches++
 	if survival {
 		if score < 20 {
 			started = started.Add(time.Second)
@@ -462,6 +497,10 @@ func catch() {
 		}
 	}
 	switch kind {
+	case 3:
+		score++
+		frozenUntil = time.Now().Add(3 * time.Second)
+		play(1568, 60, 1175, 60, 880, 120)
 	case 1:
 		score += 3
 		play(988, 70, 1319, 140)
@@ -485,6 +524,8 @@ func catch() {
 		kind, s = 1, "★ ZLATÉ +3"
 	case n < 3:
 		kind, s = 2, "ČAS +2 s"
+	case n < 4:
+		kind, s = 3, "❄ MRÁZ"
 	}
 	text(button, s)
 	trapOn = false
@@ -501,6 +542,8 @@ func click(h uintptr) {
 		labels()
 		saveSettings()
 		status(secondsLeft())
+	case h == statsButton && !running:
+		showStats()
 	case h == helpButton && !running:
 		messageBox.Call(main_, ptr(helpText), ptr("Ako hrať"), 0x40)
 	case h == startButton && !running:
@@ -525,6 +568,7 @@ func click(h uintptr) {
 		}
 		trapOn = false
 		show(trap, false)
+		roundTraps++
 		play(220, 250)
 		status(secondsLeft())
 	}
@@ -541,15 +585,19 @@ func tick() {
 			best = score
 			saveFile(recordFile(), strconv.Itoa(best))
 		}
+		saveRound()
 		status(0)
 		play(660, 150, 520, 150, 390, 300)
 		msgText := fmt.Sprintf("Koniec! Tvoje skóre: %d\nRekord: %d", score, best)
-		messageBox.Call(main_, ptr(msgText), ptr("Chyť tlačidlo v2.5"), 0x40)
+		messageBox.Call(main_, ptr(msgText), ptr("Chyť tlačidlo v3.0 beta"), 0x40)
 		reset()
 		return
 	}
 	status(secondsLeft())
 	d := difficulties[level]
+	if time.Now().Before(frozenUntil) {
+		return
+	}
 	// čím vyššie skóre, tým rýchlejšie tlačidlo uhýba
 	if time.Since(lastJump) < time.Duration(max(d.min, d.wait-score*d.step))*time.Millisecond {
 		return
@@ -576,6 +624,8 @@ func draw(lParam uintptr) {
 			fill, ink = colGold, colBlack
 		} else if kind == 2 {
 			fill = colGreen
+		} else if kind == 3 {
+			fill, ink = colIce, colBlack
 		}
 	}
 	if item.ItemState&1 != 0 { // stlačené: stmaviť
@@ -612,7 +662,7 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		setBkMode.Call(wParam, 1)
 		return background
 	case 0x0005: // WM_SIZE (1 = minimalizované)
-		if startButton != 0 && trap != 0 && helpButton != 0 {
+		if startButton != 0 && trap != 0 && statsButton != 0 {
 			if wParam == 1 {
 				pause()
 			} else {
@@ -645,7 +695,7 @@ func main() {
 	const style = 0x00CB0000 // titulok, menu, minimalizácia a maximalizácia
 	r := rect{0, 0, width, height}
 	adjustRect.Call(uintptr(unsafe.Pointer(&r)), style, 0)
-	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v2.5 (F11 celá obrazovka, P pauza)"), style|0x10000000,
+	main_, _, _ = createWindow.Call(0, ptr("ChytTlacidlo"), ptr("Chyť tlačidlo v3.0 beta (F11 celá obrazovka, P pauza)"), style|0x10000000,
 		0x80000000, 0x80000000, uintptr(r.R-r.L), uintptr(r.B-r.T), 0, 0, inst, 0)
 
 	child := func(class, caption string, style uintptr) uintptr {
@@ -663,6 +713,7 @@ func main() {
 	soundButton = child("BUTTON", "", ownerDraw)
 	modeButton = child("BUTTON", "", ownerDraw)
 	helpButton = child("BUTTON", "Ako hrať", ownerDraw)
+	statsButton = child("BUTTON", "Štatistiky", ownerDraw)
 
 	wasFullscreen := loadSettings()
 	labels()
